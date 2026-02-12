@@ -1,165 +1,183 @@
 from flask import Flask, jsonify, render_template_string
 import time
 import os
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 
 app = Flask(__name__)
 start_time = time.time()
 
-# Global list to store cpu history
 cpu_history = [0.0] 
+LOG_FILE = "history.log"
 
-# ---------- SYSTEM UTILS ----------
+
+def get_india_time():
+    """Calculates current time in IST (UTC+5:30)."""
+    ist_delta = timedelta(hours=5, minutes=30)
+    return datetime.now(timezone(ist_delta)).strftime("%Y-%m-%d %I:%M:%S %p")
 
 def get_cpu_usage():
-    """Calculates CPU usage. Always returns a dict to avoid subscript errors."""
+    """Safe calculation of CPU usage from /proc/stat."""
     def read_stat():
         try:
             with open("/proc/stat", "r") as f:
                 fields = list(map(int, f.readline().split()[1:]))
-            return fields[3], sum(fields) # idle, total
-        except Exception:
-            return 0, 0
+            return fields[3], sum(fields)
+        except: return 0, 0
 
-    idle1, total1 = read_stat()
+    i1, t1 = read_stat()
     time.sleep(0.5)
-    idle2, total2 = read_stat()
-
-    idle_delta = idle2 - idle1
-    total_delta = total2 - total1
-
-    # Fix: Ensure we always assign a float to 'cpu' but return the dict
-    if total_delta <= 0:
-        cpu = 0.0
-    else:
-        cpu = max(0.0, round(100 * (1 - idle_delta / total_delta), 2))
+    i2, t2 = read_stat()
     
+    delta_t = t2 - t1
+    # Ensure always returning a dict to avoid 'float' subscriptable error
+    cpu = max(0.0, round(100 * (1 - (i2 - i1) / delta_t), 2)) if delta_t > 0 else 0.0
     cpu_history.append(cpu)
-
-    return {
-        "current": cpu,
-        "highest": max(cpu_history),
-        "lowest": min(cpu_history)
-    }
+    return {"current": cpu, "highest": max(cpu_history), "lowest": min(cpu_history)}
 
 def get_memory():
-    """Reads /proc/meminfo safely."""
+    """Safe calculation of Memory usage from /proc/meminfo."""
     try:
-        meminfo = {}
+        mem = {}
         with open("/proc/meminfo") as f:
             for line in f:
-                parts = line.split(":")
-                if len(parts) == 2:
-                    meminfo[parts[0]] = int(parts[1].strip().split()[0])
-
-        total = meminfo.get("MemTotal", 1) # Avoid div by zero
-        available = meminfo.get("MemAvailable", meminfo.get("MemFree", total))
-        used_percent = (total - available) / total * 100
-        return round(used_percent, 2)
-    except Exception:
-        return 0.0
+                p = line.split(":")
+                if len(p) == 2: mem[p[0]] = int(p[1].strip().split()[0])
+        total = mem.get("MemTotal", 1)
+        avail = mem.get("MemAvailable", mem.get("MemFree", total))
+        return round((total - avail) / total * 100, 2)
+    except: return 0.0
 
 def calculate_health(cpu, mem):
-    """Generates health score and UI colors."""
+    """Returns status based on resource usage."""
     score = 100 - ((cpu * 0.5) + (mem * 0.5))
     score = max(0, min(100, int(score)))
-
-    if score > 70:
-        return score, "Healthy System", "#16a34a"
-    elif score >= 40:
-        return score, "Warning: Moderate Load", "#facc15"
-    return score, "Critical: High Load", "#dc2626"
+    if score > 70: return score, "Healthy System", "#10b981" 
+    if score >= 40: return score, "Moderate Load", "#f59e0b"  
+    return score, "Critical Load", "#ef4444"                
 
 # ---------- ROUTES ----------
 
 @app.route("/analyze")
 def analyze():
-    """Returns JSON metrics for the dashboard."""
-    cpu = get_cpu_usage()
-    mem = get_memory()
-    score, msg, color = calculate_health(cpu["current"], mem)
+    """This route explicitly returns JSON data."""
+    cpu_data = get_cpu_usage()
+    mem_val = get_memory()
+    score, msg, color = calculate_health(cpu_data["current"], mem_val)
 
-    data = {
-        "timestamp": datetime.now(timezone.utc).isoformat(),
-        "uptime_seconds": int(time.time() - start_time),
-        "cpu_metric": cpu,
-        "memory_metric": f"{mem}%",
-        "health_score": score,
-        "status": msg
+    # Prepare JSON response
+    result = {
+        "metrics": {
+            "timestamp_ist": get_india_time(),
+            "uptime": f"{int(time.time() - start_time)}s",
+            "cpu_metric": cpu_data,
+            "memory_usage": f"{mem_val}%",
+            "health_score": score,
+            "status": msg
+        }
     }
 
-    # Log the result
+    # Internal Logging
     try:
-        with open("history.log", "a") as f:
-            f.write(str(data) + "\n")
-    except Exception:
-        pass # Handle read-only filesystems if necessary
+        with open(LOG_FILE, "a") as f:
+            f.write(f"[{result['metrics']['timestamp_ist']}] Score: {score} | CPU: {cpu_data['current']}% | MEM: {mem_val}%\n")
+        
+        # Add updated logs to the same JSON response
+        with open(LOG_FILE, "r") as f:
+            result["logs"] = "".join(f.readlines()[-15:])
+    except:
+        result["logs"] = "Logging error or no history yet."
 
-    return jsonify(data)
+    return jsonify(result)
 
 @app.route("/")
 def home():
-    # Initial load data
     cpu_data = get_cpu_usage()
-    mem = get_memory()
-    score, msg, color = calculate_health(cpu_data["current"], mem)
-
-    logs = ""
-    if os.path.exists("history.log"):
+    mem_val = get_memory()
+    score, msg, color = calculate_health(cpu_data["current"], mem_val)
+    
+    logs_initial = "No system logs found."
+    if os.path.exists(LOG_FILE):
         try:
-            with open("history.log") as f:
-                logs = "".join(f.readlines()[-10:])
-        except Exception:
-            logs = "Could not read logs."
+            with open(LOG_FILE, "r") as f:
+                logs_initial = "".join(f.readlines()[-15:])
+        except: pass
 
     html = f"""
     <!DOCTYPE html>
-    <html>
+    <html lang="en">
     <head>
+        <meta charset="UTF-8">
         <title>Cloud Health Dashboard</title>
+        <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600&family=JetBrains+Mono&display=swap" rel="stylesheet">
         <style>
-            body {{ font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; background: {color}; color: white; padding: 40px; transition: background 0.5s; }}
-            .container {{ max-width: 800px; margin: auto; }}
-            .card {{ background: white; color: #333; padding: 25px; border-radius: 12px; box-shadow: 0 4px 15px rgba(0,0,0,0.2); margin-top: 20px; }}
-            button {{ background: #2563eb; color: white; border: none; padding: 12px 24px; border-radius: 6px; cursor: pointer; font-size: 16px; font-weight: bold; }}
-            button:hover {{ background: #1d4ed8; }}
-            pre {{ background: #1e293b; color: #38bdf8; padding: 15px; border-radius: 8px; overflow-x: auto; font-size: 13px; }}
-            .json-result {{ border-left: 5px solid #2563eb; background: #f8fafc; color: #1e293b; }}
+            :root {{ --health-color: {color}; }}
+            body {{ 
+                margin: 0; padding: 0; font-family: 'Inter', sans-serif;
+                background: linear-gradient(135deg, #0f172a 0%, #1e293b 100%);
+                color: #f8fafc; min-height: 100vh; display: flex; align-items: center; justify-content: center;
+            }}
+            .container {{ width: 95%; max-width: 1100px; padding: 20px; }}
+            .card {{
+                background: rgba(255, 255, 255, 0.03); backdrop-filter: blur(12px);
+                border: 1px solid rgba(255, 255, 255, 0.1); border-radius: 16px; padding: 30px;
+                box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.5);
+            }}
+            .grid {{ display: grid; grid-template-columns: 1fr 1fr; gap: 25px; margin-top: 25px; }}
+            button {{
+                width: 100%; background: #3b82f6; color: white; border: none; padding: 16px;
+                border-radius: 12px; font-weight: 600; cursor: pointer; transition: 0.3s;
+            }}
+            button:hover {{ background: #2563eb; transform: translateY(-2px); }}
+            pre {{ 
+                background: #020617; color: #cbd5e1; padding: 15px; border-radius: 8px; 
+                font-family: 'JetBrains Mono', monospace; font-size: 0.8rem; 
+                border: 1px solid #1e293b; height: 320px; overflow: auto; margin: 0;
+            }}
+            .label {{ color: #38bdf8; font-size: 0.7rem; text-transform: uppercase; margin-bottom: 8px; letter-spacing: 1px; }}
+            #log-display {{ white-space: pre-wrap; word-break: break-all; color: #94a3b8; }}
         </style>
     </head>
     <body>
         <div class="container">
-            <h1>Cloud Run Health Monitor</h1>
-            <p>Current Status: <strong>{msg}</strong> | Score: <strong>{score}</strong></p>
-
+            <div style="text-align:center; margin-bottom: 20px;">
+                <h1 style="margin:0; font-weight:300;">Cloud Run <span style="color:var(--health-color)">Monitor</span></h1>
+                <div style="background:var(--health-color); display:inline-block; padding:5px 15px; border-radius:20px; font-size:0.8rem; margin-top:10px;">{msg} — {score}%</div>
+            </div>
             <div class="card">
-                <button onclick="runAnalysis()">Run Live Analysis</button>
-                
-                <h3>Latest JSON Response</h3>
-                <pre id="json-display" class="json-result">Waiting for input...</pre>
-
-                <h3>Log History (Last 10)</h3>
-                <pre>{logs if logs else "No history recorded yet."}</pre>
+                <button onclick="runAnalysis()" id="runBtn">Initiate System Analysis</button>
+                <div class="grid">
+                    <div>
+                        <div class="label">JSON Result</div>
+                        <pre id="json-display">System ready...</pre>
+                    </div>
+                    <div>
+                        <div class="label">Recent History</div>
+                        <pre id="log-display">{logs_initial}</pre>
+                    </div>
+                </div>
             </div>
         </div>
-
         <script>
             async function runAnalysis() {{
-                const btn = document.querySelector('button');
-                const display = document.getElementById('json-display');
-                
-                btn.innerText = "Processing...";
+                const btn = document.getElementById('runBtn');
+                const jsonBox = document.getElementById('json-display');
+                const logBox = document.getElementById('log-display');
+                btn.innerText = "Analyzing...";
                 btn.disabled = true;
 
                 try {{
                     const response = await fetch('/analyze');
                     const data = await response.json();
-                    display.innerText = JSON.stringify(data, null, 4);
-                    // Optional: Update background color dynamically here if needed
+                    
+                    // Display JSON metrics
+                    jsonBox.innerText = JSON.stringify(data.metrics, null, 2);
+                    // Update Logs from JSON response
+                    logBox.innerText = data.logs;
+                    logBox.scrollTop = logBox.scrollHeight;
                 }} catch (e) {{
-                    display.innerText = "Error fetching analysis.";
+                    jsonBox.innerText = "Error: Route /analyze not responding.";
                 }} finally {{
-                    btn.innerText = "Run Live Analysis";
+                    btn.innerText = "Initiate System Analysis";
                     btn.disabled = false;
                 }}
             }}
@@ -170,34 +188,8 @@ def home():
     return render_template_string(html)
 
 if __name__ == "__main__":
-    # Cloud Run uses the PORT environment variable
     port = int(os.environ.get("PORT", 8080))
     app.run(host="0.0.0.0", port=port)
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 
